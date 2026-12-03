@@ -32,6 +32,37 @@ type productVariantRow struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 }
 
+const visibleProductVariants = `
+	FROM product_variants pv
+	JOIN package_sizes ps ON ps.id = pv.package_size_id AND ps.is_active = TRUE
+	WHERE pv.product_id = p.id AND pv.is_active = TRUE
+`
+
+const productVariantsJSON = productVariantAggregate + visibleProductVariants + `) AS variants`
+
+const productVariantAggregate = `(
+	SELECT jsonb_agg(
+		jsonb_build_object(
+			'id', pv.id,
+			'package_size_id', ps.id,
+			'package_size_name', ps.name,
+			'price', pv.price::text,
+			'stock_quantity', pv.stock_quantity,
+			'is_active', pv.is_active,
+			'created_at', pv.created_at,
+			'updated_at', pv.updated_at
+		)
+		ORDER BY ps.weight_grams, pv.id
+	)
+`
+
+const visibleProducts = `
+	FROM products p
+	JOIN categories c ON c.id = p.category_id AND c.is_active = TRUE
+	WHERE p.is_active = TRUE
+		AND EXISTS (SELECT 1 ` + visibleProductVariants + `)
+`
+
 func (r *ProductRepository) GetActiveProducts(
 	ctx context.Context,
 	search string,
@@ -63,31 +94,7 @@ func (r *ProductRepository) GetActiveProducts(
 			p.created_at,
 			p.updated_at,
 			COUNT(*) OVER() AS total_count,
-			COALESCE(
-				(
-					SELECT jsonb_agg(
-						jsonb_build_object(
-							'id', pv.id,
-							'package_size_id', ps.id,
-							'package_size_name', ps.name,
-							'price', pv.price::text,
-							'stock_quantity', pv.stock_quantity,
-							'is_active', pv.is_active,
-							'created_at', pv.created_at,
-							'updated_at', pv.updated_at
-						)
-						ORDER BY ps.weight_grams
-					)
-					FROM product_variants pv
-					JOIN package_sizes ps ON ps.id = pv.package_size_id
-					WHERE pv.product_id = p.id
-						AND pv.is_active = TRUE
-				),
-				'[]'::jsonb
-			) AS variants
-		FROM products p
-		LEFT JOIN categories c ON c.id = p.category_id
-		WHERE p.is_active = TRUE
+			` + productVariantsJSON + visibleProducts + `
 			AND ($1 = '' OR p.name ILIKE '%' || $1 || '%')
 			AND ($2 = '' OR c.slug = $2)
 		ORDER BY p.created_at DESC
@@ -102,8 +109,6 @@ func (r *ProductRepository) GetActiveProducts(
 
 	products := make([]models.Product, 0)
 	total := 0
-	fmt.Printf("DEBUG: page=%d limit=%d offset=%d\n", page, limit, offset)
-	fmt.Printf("DEBUG: SQL query uses LIMIT $3 OFFSET $4\n")
 	for rows.Next() {
 		var product models.Product
 		var variantsJSON []byte
@@ -125,31 +130,13 @@ func (r *ProductRepository) GetActiveProducts(
 			return nil, 0, fmt.Errorf("scan product: %w", err)
 		}
 
-		var variantRows []productVariantRow
-		if err := json.Unmarshal(variantsJSON, &variantRows); err != nil {
+		product.Variants, err = decodeProductVariants(product.ID, variantsJSON)
+		if err != nil {
 			return nil, 0, fmt.Errorf("decode product variants: %w", err)
-		}
-
-		product.Variants = make([]models.ProductVariant, 0, len(variantRows))
-
-		for _, variant := range variantRows {
-			product.Variants = append(product.Variants, models.ProductVariant{
-				ID:              variant.ID,
-				ProductID:       product.ID,
-				PackageSizeID:   variant.PackageSizeID,
-				PackageSizeName: variant.PackageSizeName,
-				Price:           variant.Price,
-				StockQuantity:   variant.StockQuantity,
-				IsActive:        variant.IsActive,
-				CreatedAt:       variant.CreatedAt,
-				UpdatedAt:       variant.UpdatedAt,
-			})
 		}
 
 		products = append(products, product)
 	}
-
-	fmt.Printf("DEBUG: products returned=%d, total=%d\n", len(products), total)
 
 	if err := rows.Err(); err != nil {
 		return nil, 0, fmt.Errorf("iterate products: %w", err)
@@ -173,31 +160,8 @@ func (r *ProductRepository) GetProductByID(
 			p.is_active,
 			p.created_at,
 			p.updated_at,
-			COALESCE(
-				jsonb_agg(
-					jsonb_build_object(
-						'id', pv.id,
-						'package_size_id', ps.id,
-						'package_size_name', ps.name,
-						'price', pv.price::text,
-						'stock_quantity', pv.stock_quantity,
-						'is_active', pv.is_active,
-						'created_at', pv.created_at,
-						'updated_at', pv.updated_at
-					)
-					ORDER BY ps.weight_grams
-				) FILTER (WHERE pv.id IS NOT NULL),
-				'[]'::jsonb
-			) AS variants
-		FROM products p
-		LEFT JOIN product_variants pv
-			ON pv.product_id = p.id
-			AND pv.is_active = TRUE
-		LEFT JOIN package_sizes ps
-			ON ps.id = pv.package_size_id
-		WHERE p.id = $1
-			AND p.is_active = TRUE
-		GROUP BY p.id
+			` + productVariantsJSON + visibleProducts + `
+			AND p.id = $1
 	`
 
 	var product models.Product
@@ -222,17 +186,24 @@ func (r *ProductRepository) GetProductByID(
 		return nil, fmt.Errorf("query product by ID: %w", err)
 	}
 
-	var variantRows []productVariantRow
-	if err := json.Unmarshal(variantsJSON, &variantRows); err != nil {
+	product.Variants, err = decodeProductVariants(product.ID, variantsJSON)
+	if err != nil {
 		return nil, fmt.Errorf("decode product variants: %w", err)
 	}
+	return &product, nil
+}
 
-	product.Variants = make([]models.ProductVariant, 0, len(variantRows))
+func decodeProductVariants(productID string, data []byte) ([]models.ProductVariant, error) {
+	var variantRows []productVariantRow
+	if err := json.Unmarshal(data, &variantRows); err != nil {
+		return nil, err
+	}
 
+	variants := make([]models.ProductVariant, 0, len(variantRows))
 	for _, variant := range variantRows {
-		product.Variants = append(product.Variants, models.ProductVariant{
+		variants = append(variants, models.ProductVariant{
 			ID:              variant.ID,
-			ProductID:       product.ID,
+			ProductID:       productID,
 			PackageSizeID:   variant.PackageSizeID,
 			PackageSizeName: variant.PackageSizeName,
 			Price:           variant.Price,
@@ -242,6 +213,5 @@ func (r *ProductRepository) GetProductByID(
 			UpdatedAt:       variant.UpdatedAt,
 		})
 	}
-
-	return &product, nil
+	return variants, nil
 }

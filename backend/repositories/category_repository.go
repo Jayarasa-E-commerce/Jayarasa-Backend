@@ -1,12 +1,15 @@
-
 package repositories
 
 import (
 	"context"
 	"fmt"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"errors"
 	"jayarasa-backend/models"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/jackc/pgx/v5"
 )
 
 type CategoryRepository struct {
@@ -68,4 +71,45 @@ func (r *CategoryRepository) GetActiveCategories(
 	}
 
 	return categories, nil
+}
+
+func (r *CategoryRepository) GetCategoryByID(
+	ctx context.Context,
+	id string,
+) (*models.Category, error) {
+	query := `
+        SELECT
+            id,
+            name,
+            slug,
+            description,
+            is_active,
+            created_at,
+            updated_at
+        FROM categories
+        WHERE id = $1
+            AND is_active = TRUE
+    `
+
+	var category models.Category
+
+	err := r.db.QueryRow(ctx, query, id).Scan(
+		&category.ID,
+		&category.Name,
+		&category.Slug,
+		&category.Description,
+		&category.IsActive,
+		&category.CreatedAt,
+		&category.UpdatedAt,
+	)
+
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("query category by ID: %w", err)
+	}
+
+	return &category, nil
 }

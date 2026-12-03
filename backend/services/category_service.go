@@ -24,3 +24,10 @@ func (s *CategoryService) GetActiveCategories(
 ) ([]models.Category, error) {
 	return s.categoryRepo.GetActiveCategories(ctx)
 }
+
+func (s *CategoryService) GetCategoryByID(
+	ctx context.Context,
+	id string,
+) (*models.Category, error) {
+	return s.categoryRepo.GetCategoryByID(ctx, id)
+}
