@@ -1,5 +1,7 @@
 package models
 
+import "encoding/json"
+
 // Prices are decimal strings to match the public catalog and preserve exact amounts.
 type CategoryInput struct {
 	Name        string  `json:"name" binding:"required,max=100"`
@@ -15,12 +17,23 @@ type PackageSizeInput struct {
 }
 
 type ProductInput struct {
-	CategoryID  string  `json:"category_id" binding:"required,uuid"`
-	Name        string  `json:"name" binding:"required,max=200"`
-	Slug        string  `json:"slug" binding:"required,max=220"`
-	Description *string `json:"description"`
-	ImageURL    *string `json:"image_url" binding:"omitempty,http_url"`
-	IsActive    *bool   `json:"is_active"`
+	CategoryID  string          `json:"category_id" binding:"required,uuid"`
+	Name        string          `json:"name" binding:"required,max=200"`
+	Slug        string          `json:"slug" binding:"required,max=220"`
+	Description *string         `json:"description"`
+	ImageURL    ProductImageURL `json:"image_url"`
+	IsActive    *bool           `json:"is_active"`
+}
+
+// A missing field preserves the current photo; an explicit null removes it.
+type ProductImageURL struct {
+	URL     *string
+	Present bool
+}
+
+func (p *ProductImageURL) UnmarshalJSON(data []byte) error {
+	p.Present = true
+	return json.Unmarshal(data, &p.URL)
 }
 
 type ProductVariantInput struct {

@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"jayarasa-backend/models"
+	"jayarasa-backend/productphotos"
 )
 
 var (
@@ -108,11 +109,12 @@ func AdminProducts(db *pgxpool.Pool) CatalogResource[models.ProductInput, models
 		columns: `id, category_id, name, slug, description, image_url, is_active, created_at, updated_at,
 			COALESCE(` + productVariantAggregate + ` FROM product_variants pv
 			JOIN package_sizes ps ON ps.id = pv.package_size_id WHERE pv.product_id = entry.id), '[]'::jsonb)`,
-		insert: `INSERT INTO products (category_id, name, slug, description, image_url, is_active) VALUES ($1, $2, $3, $4, $5, $6)`,
-		replace: `UPDATE products SET category_id = $1, name = $2, slug = $3, description = $4, image_url = $5,
-			is_active = $6, updated_at = NOW() WHERE id = $7`,
+		insert: `INSERT INTO products (category_id, name, slug, description, image_url, is_active)
+			VALUES ($1, $2, $3, $4, CASE WHEN $7::boolean THEN $5::text END, $6)`,
+		replace: `UPDATE products SET category_id = $1, name = $2, slug = $3, description = $4,
+			image_url = CASE WHEN $7::boolean THEN $5::text ELSE image_url END, is_active = $6, updated_at = NOW() WHERE id = $8`,
 		parameters: func(input models.ProductInput) []any {
-			return []any{input.CategoryID, input.Name, input.Slug, input.Description, input.ImageURL, activeByDefault(input.IsActive)}
+			return []any{input.CategoryID, input.Name, input.Slug, input.Description, input.ImageURL.URL, activeByDefault(input.IsActive), input.ImageURL.Present}
 		},
 		scan: scanAdminProduct,
 	}
@@ -158,6 +160,7 @@ func scanAdminProduct(row pgx.CollectableRow) (models.Product, error) {
 	if err != nil {
 		return product, err
 	}
+	product.ImageURL = productphotos.ManagedURL(product.ImageURL)
 	product.Variants, err = decodeProductVariants(product.ID, variants)
 	return product, err
 }

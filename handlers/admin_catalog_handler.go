@@ -8,6 +8,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"jayarasa-backend/models"
+	"jayarasa-backend/productphotos"
 	"jayarasa-backend/repositories"
 )
 
@@ -33,9 +34,10 @@ func NewAdminPackageSizeHandler(repository repositories.CatalogResource[models.P
 	}}
 }
 
-func NewAdminProductHandler(repository repositories.CatalogResource[models.ProductInput, models.Product]) *CatalogHandler[models.ProductInput, models.Product] {
+func NewAdminProductHandler(repository repositories.CatalogResource[models.ProductInput, models.Product], photos *productphotos.Store) *CatalogHandler[models.ProductInput, models.Product] {
 	return &CatalogHandler[models.ProductInput, models.Product]{repository, func(input *models.ProductInput) (*bool, bool) {
-		return input.IsActive, normalizeCatalogName(&input.Name) && catalogSlug.MatchString(input.Slug) && validCatalogText(input.Description, input.ImageURL)
+		return input.IsActive, normalizeCatalogName(&input.Name) && catalogSlug.MatchString(input.Slug) &&
+			validCatalogText(input.Description) && (input.ImageURL.URL == nil || photos.Has(*input.ImageURL.URL))
 	}}
 }
 
