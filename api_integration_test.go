@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"jayarasa-backend/config"
 )
 
 const (
@@ -23,7 +24,17 @@ const (
 )
 
 func TestCustomerAndWorkerAPI(t *testing.T) {
-	db, api := newTestAPI(t)
+	db, api, authProvider := newTestAPI(t)
+
+	t.Run("an existing customer can restore their account from a Go session cookie", func(t *testing.T) {
+		testAccountSession(t, api)
+	})
+	t.Run("a session survives access token expiry and concurrent profile requests", func(t *testing.T) {
+		testSessionRenewal(t, api, authProvider)
+	})
+	t.Run("sign-out invalidates the session even if the old cookie is sent again", func(t *testing.T) {
+		testSignOut(t, api)
+	})
 
 	t.Run("profiles use verified identities and stored roles", func(t *testing.T) {
 		request(t, api, "GET", "/api/me", "", "", 401)
@@ -112,19 +123,22 @@ func TestCustomerAndWorkerAPI(t *testing.T) {
 	t.Run("concurrent cancellations restore stock once", func(t *testing.T) {
 		testCancellation(t, db, api)
 	})
+	t.Run("storefront sessions place and fulfill orders and restock inventory", func(t *testing.T) {
+		testStorefrontSessionWorkflow(t, api)
+	})
 }
 
-func newTestAPI(t *testing.T) (*pgxpool.Pool, http.Handler) {
+func newTestAPI(t *testing.T) (*pgxpool.Pool, http.Handler, *testSessionProvider) {
 	t.Helper()
 	dsn := os.Getenv("JAYARASA_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("set JAYARASA_TEST_DATABASE_URL to a disposable, empty local PostgreSQL database")
 	}
-	config, err := pgxpool.ParseConfig(dsn)
-	if err != nil || (config.ConnConfig.Host != "127.0.0.1" && config.ConnConfig.Host != "localhost" && config.ConnConfig.Host != "::1") {
+	dbConfig, err := pgxpool.ParseConfig(dsn)
+	if err != nil || (dbConfig.ConnConfig.Host != "127.0.0.1" && dbConfig.ConnConfig.Host != "localhost" && dbConfig.ConnConfig.Host != "::1") {
 		t.Fatal("the integration test database must be local")
 	}
-	db, err := pgxpool.NewWithConfig(t.Context(), config)
+	db, err := pgxpool.NewWithConfig(t.Context(), dbConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,12 +167,22 @@ func newTestAPI(t *testing.T) (*pgxpool.Pool, http.Handler) {
 	execFixture(t, db, `INSERT INTO users (id, email, full_name, role) VALUES ($1, 'worker@example.com', 'Packing Worker', 'WORKER')`, workerID)
 	execFixture(t, db, `INSERT INTO users (id, email, full_name, role) VALUES ($1, 'admin@example.com', 'Store Admin', 'ADMIN')`, adminID)
 
+	authProvider := &testSessionProvider{}
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "GET" || r.URL.Path != "/auth/v1/user" || r.Header.Get("apikey") != "test-public-key" {
+		if r.Header.Get("apikey") != "test-public-key" {
+			http.Error(w, "unexpected auth request", 500)
+			return
+		}
+		if r.Method == "POST" && r.URL.Path == "/auth/v1/token" {
+			authProvider.tokenGrant(w, r)
+			return
+		}
+		if r.Method != "GET" || r.URL.Path != "/auth/v1/user" {
 			http.Error(w, "unexpected auth request", 500)
 			return
 		}
 		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		token = authProvider.identity(token)
 		ids := map[string]string{"customer": customerID, "other": otherID, "worker": workerID, "admin": adminID, "unconfirmed": customerID}
 		id := ids[token]
 		if id == "" {
@@ -172,7 +196,17 @@ func newTestAPI(t *testing.T) (*pgxpool.Pool, http.Handler) {
 		_ = json.NewEncoder(w).Encode(user)
 	}))
 	t.Cleanup(provider.Close)
-	return db, newRouter(db, provider.URL, "test-public-key")
+	api, err := newRouter(db, &config.Config{
+		AppOrigin:              testAppOrigin,
+		SupabaseURL:            provider.URL,
+		SupabasePublishableKey: "test-public-key",
+		SessionEncryptionKey:   make([]byte, 32),
+		ProductPhotoDir:        t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db, api, authProvider
 }
 
 func execFixture(t *testing.T, db *pgxpool.Pool, query string, args ...any) {

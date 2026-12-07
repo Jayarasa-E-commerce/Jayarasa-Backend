@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"jayarasa-backend/models"
+	"jayarasa-backend/productphotos"
 
 	"errors"
 	"github.com/jackc/pgx/v5"
@@ -135,6 +136,7 @@ func (r *ProductRepository) GetActiveProducts(
 			return nil, 0, fmt.Errorf("decode product variants: %w", err)
 		}
 
+		product.ImageURL = productphotos.ManagedURL(product.ImageURL)
 		products = append(products, product)
 	}
 
@@ -190,6 +192,7 @@ func (r *ProductRepository) GetProductByID(
 	if err != nil {
 		return nil, fmt.Errorf("decode product variants: %w", err)
 	}
+	product.ImageURL = productphotos.ManagedURL(product.ImageURL)
 	return &product, nil
 }
 

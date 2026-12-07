@@ -55,7 +55,15 @@ func testAdminCatalog(t *testing.T, api http.Handler) {
 	request(t, api, "PUT", admin+"/categories/"+category["id"].(string), "admin", categoryBody, 400)
 	size := responseData(t, request(t, api, "POST", admin+"/package-sizes", "admin", `{"name":"200g","weight_grams":200}`, 201))
 	request(t, api, "GET", "/api/package-sizes/"+size["id"].(string), "", "", 200)
-	productBody := fmt.Sprintf(`{"category_id":%q,"name":"Mango","slug":"mango","image_url":"https://example.com/mango.jpg"}`, category["id"])
+	upload := newPhotoUpload(t, testPNG(t, 2))
+	upload.Header.Set("Authorization", "Bearer admin")
+	photo := httptest.NewRecorder()
+	api.ServeHTTP(photo, upload)
+	if photo.Code != http.StatusCreated {
+		t.Fatalf("could not upload product photo: %d %s", photo.Code, photo.Body)
+	}
+	photoURL := responseData(t, photo)["image_url"].(string)
+	productBody := fmt.Sprintf(`{"category_id":%q,"name":"Mango","slug":"mango","image_url":%q}`, category["id"], photoURL)
 	product := responseData(t, request(t, api, "POST", admin+"/products", "admin", productBody, 201))
 	productPath := "/products/" + product["id"].(string)
 	request(t, api, "GET", "/api"+productPath, "", "", 404)
@@ -67,7 +75,20 @@ func testAdminCatalog(t *testing.T, api http.Handler) {
 		t.Fatalf("unexpected variant: %v", variant)
 	}
 	request(t, api, "POST", admin+"/product-variants", "admin", variantBody, 409)
-	request(t, api, "GET", "/api"+productPath, "", "", 200)
+	publicProduct := responseData(t, request(t, api, "GET", "/api"+productPath, "", "", 200))
+	if publicProduct["image_url"] != photoURL {
+		t.Fatalf("public product did not return its managed photo: %v", publicProduct)
+	}
+	metadata := fmt.Sprintf(`{"category_id":%q,"name":"Mango","slug":"mango","is_active":true}`, category["id"])
+	metadataUpdate := responseData(t, request(t, api, "PUT", admin+productPath, "admin", metadata, 200))
+	if metadataUpdate["image_url"] != photoURL {
+		t.Fatal("saving product details without a photo field must retain the current photo")
+	}
+	removePhoto := fmt.Sprintf(`{"category_id":%q,"name":"Mango","slug":"mango","is_active":true,"image_url":null}`, category["id"])
+	removed := responseData(t, request(t, api, "PUT", admin+productPath, "admin", removePhoto, 200))
+	if removed["image_url"] != nil {
+		t.Fatal("an explicit null must remove the photo from the product")
+	}
 	supplier := responseData(t, request(t, api, "POST", admin+"/suppliers", "admin", `{"name":"Orchard","email":"orders@example.com"}`, 201))
 	request(t, api, "GET", admin+"/suppliers/"+supplier["id"].(string), "admin", "", 200)
 	request(t, api, "GET", admin+"/suppliers", "admin", "", 200)
