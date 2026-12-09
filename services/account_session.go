@@ -6,7 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"net/http"
 	"time"
+
+	"github.com/google/uuid"
 
 	"jayarasa-backend/models"
 	"jayarasa-backend/repositories"
@@ -21,11 +24,16 @@ func (s *AuthService) SignIn(ctx context.Context, email, password string) (*mode
 	if s.sessions == nil {
 		return nil, "", ErrAuthUnavailable
 	}
-	tokens, err := s.tokenGrant(ctx, "password", map[string]string{"email": email, "password": password})
+	credentials := map[string]string{"email": email, "password": password}
+	tokens, err := s.tokenGrant(ctx, "password", credentials)
+	var expectedID uuid.UUID
+	if errors.Is(err, ErrEmailNotConfirmed) && s.secretKey != "" {
+		tokens, expectedID, err = s.finishPendingSignIn(ctx, credentials)
+	}
 	if err != nil {
 		return nil, "", err
 	}
-	user, err := s.Authenticate(ctx, tokens.AccessToken)
+	user, err := s.authenticate(ctx, tokens.AccessToken, expectedID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -38,6 +46,54 @@ func (s *AuthService) SignIn(ctx context.Context, email, password string) (*mode
 		return nil, "", err
 	}
 	return user, base64.RawURLEncoding.EncodeToString(secret[:]), nil
+}
+
+func (s *AuthService) finishPendingSignIn(ctx context.Context, credentials map[string]string) (repositories.SessionTokens, uuid.UUID, error) {
+	email := credentials["email"]
+	id, err := s.users.PendingCustomerID(ctx, email)
+	if err != nil {
+		return repositories.SessionTokens{}, uuid.Nil, ErrAuthUnavailable
+	}
+	if id == uuid.Nil {
+		return repositories.SessionTokens{}, uuid.Nil, ErrEmailNotConfirmed
+	}
+
+	// Supabase returns email_not_confirmed after checking the password.
+	// Verify again with the pending user's ID identified before any update.
+	tokens, err := s.tokenGrant(ctx, "password", credentials)
+	if !errors.Is(err, ErrEmailNotConfirmed) {
+		return tokens, id, err
+	}
+	currentID, err := s.users.PendingCustomerID(ctx, email)
+	if err != nil {
+		return tokens, id, ErrAuthUnavailable
+	}
+	if currentID == id {
+		if err := s.confirmPendingCustomer(ctx, id); err != nil {
+			return tokens, id, err
+		}
+	}
+	// A password grant must still succeed before issuing the browser session.
+	tokens, err = s.tokenGrant(ctx, "password", credentials)
+	return tokens, id, err
+}
+
+func (s *AuthService) confirmPendingCustomer(ctx context.Context, id uuid.UUID) error {
+	res, err := s.adminUserRequest(ctx, http.MethodPut, "/admin/users/"+id.String(), map[string]any{"email_confirm": true})
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	switch res.StatusCode {
+	case http.StatusOK:
+		return nil
+	case http.StatusTooManyRequests:
+		return ErrAuthRateLimited
+	case http.StatusNotFound:
+		return ErrInvalidAccessToken
+	default:
+		return ErrAuthUnavailable
+	}
 }
 
 func (s *AuthService) AuthenticateSession(ctx context.Context, cookie string) (*models.User, error) {

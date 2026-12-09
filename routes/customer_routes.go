@@ -14,5 +14,6 @@ func RegisterCustomerRoutes(api *gin.RouterGroup, cart *handlers.CartHandler, or
 	customer.DELETE("/cart/items/:id", cart.Remove)
 	customer.POST("/orders", orders.Checkout)
 	customer.GET("/orders", orders.List)
+	customer.GET("/orders/track", orders.Track)
 	customer.GET("/orders/:id", orders.Get)
 }

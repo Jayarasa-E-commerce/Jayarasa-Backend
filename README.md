@@ -17,30 +17,26 @@ Jayarasa is a Go/Gin API for a storefront with a PostgreSQL database and Supabas
 
 ### Accounts and roles
 
-Customers register with `email` and `password` through `POST /api/auth/signup`. Go requests a confirmation email from Supabase. The link opens `/account/confirm` on the storefront; the customer's click sends `token_hash` to `POST /api/auth/confirm`. After confirmation, the customer can sign in.
+Customers register with `email` and `password` through `POST /api/auth/signup`. A `202` response directs them to sign in with the same credentials. Account creation and sign-in do not require a confirmation email or manual approval.
 
-Confirmed accounts sign in through `POST /api/auth/signin` with `email` and `password`. Go signs in to Supabase Auth, stores encrypted provider tokens in PostgreSQL, and sets a seven-day `HttpOnly` cookie. `GET /api/me` restores the profile and renews provider tokens as needed. `POST /api/auth/signout` invalidates the Go session and clears the cookie. Auth requests and cookie-authenticated writes require an `Origin` header matching `APP_ORIGIN`; the browser sends it automatically.
+Accounts sign in through `POST /api/auth/signin` with `email` and `password`. Go signs in to Supabase Auth, stores encrypted provider tokens in PostgreSQL, and sets a seven-day `HttpOnly` cookie. `GET /api/me` restores the profile and renews provider tokens as needed. `POST /api/auth/signout` invalidates the Go session and clears the cookie. Auth requests and cookie-authenticated writes require an `Origin` header matching `APP_ORIGIN`; the browser sends it automatically.
 
 The storefront uses that cookie for cart, order, and staff requests. It sends the displayed profile ID in `X-Account-ID` so Go can reject a stale tab with `412` if the browser's signed-in account changes. A missing or expired session returns `401`; a signed-in account with the wrong role receives `403`.
 
-Existing API clients can send the confirmed account's access token as `Authorization: Bearer <access-token>`. The first authenticated request creates a `CUSTOMER` profile. To provision staff, have the verified account sign in first, then assign the role from the Supabase SQL editor using the user's verified UUID:
+Existing API clients can send a Supabase access token as `Authorization: Bearer <access-token>`. The first authenticated request creates a `CUSTOMER` profile. To provision staff, have the intended account sign in first, then assign the role from the Supabase SQL editor using its Supabase user UUID:
 
 ```sql
 UPDATE public.users SET role = 'WORKER', updated_at = NOW() WHERE id = '<worker-uuid>';
 UPDATE public.users SET role = 'ADMIN', updated_at = NOW() WHERE id = '<admin-uuid>';
 ```
 
-### Email confirmation setup
+### Supabase email and password setup
 
-1. In the Supabase dashboard, enable the email provider, new user sign-ups, and **Confirm email**.
-2. Under **Authentication → URL Configuration → Redirect URLs**, add `<APP_ORIGIN>/account/confirm`. For local development, use `http://localhost:5173/account/confirm`.
-3. Under **Authentication → Email Templates → Confirm signup**, use this link in the email body. Go sets `RedirectTo` to the URL from step 2.
+In the [Supabase Auth Providers settings](https://supabase.com/dashboard/project/_/auth/providers), enable the email provider and new user sign-ups. For an existing project, set `SUPABASE_SECRET_KEY` in the Go backend environment to the project's [secret API key](https://supabase.com/dashboard/project/_/settings/api-keys/) (or legacy `service_role` key), then restart Go. Go uses that key to create accounts without sending email even if **Confirm email** is on. Keep the key in the backend only.
 
-   ```html
-   <a href="{{ .RedirectTo }}#token_hash={{ .TokenHash }}">Confirm your email address</a>
-   ```
+With `SUPABASE_SECRET_KEY` configured, eligible customers who signed up under the previous confirmation requirement can sign in with their original password. After Supabase verifies the password, Go completes account setup using the same Supabase user ID, then starts the session through the normal password sign-in. The backend database connection needs read access to `auth.users` and `auth.identities` for that lookup. Without the key, a customer whose account still needs confirmation sees “Account setup is incomplete.” Previously issued confirmation links still work until they expire or the account is confirmed.
 
-4. Test **Create an account → Confirm email address → Sign in** with an email you can access. Supabase's built-in sender can deliver to project team members. Configure [custom SMTP](https://supabase.com/docs/guides/auth/auth-smtp) to send confirmation emails to customers.
+For a fresh project with no pending accounts, you can instead turn off **Confirm email** and leave `SUPABASE_SECRET_KEY` unset. With the local Supabase CLI, set `enable_confirmations = false` under `[auth.email]` in `supabase/config.toml`.
 
 ## API
 
@@ -50,12 +46,15 @@ Responses with a body use `{"data": ...}` on success and `{"error": "..."}` on f
 | --- | --- | --- |
 | Public | `GET /api/products`, `GET /api/products/:id` | Browse the active catalog. Product lists accept `search`, `category` (slug), `page`, and `limit`. |
 | Public | `GET /api/categories`, `GET /api/categories/:id`, `GET /api/package-sizes`, `GET /api/package-sizes/:id` | Browse active categories and sizes. |
-| Storefront | `POST /api/auth/signup`, `POST /api/auth/confirm` | Request a confirmation email (`202`) and verify its token (`204`). |
+| Storefront | `POST /api/auth/signup` | Register with email and password (`202`). |
+| Storefront | `POST /api/auth/confirm` | Verify a previously issued confirmation link (`204`). |
 | Storefront | `POST /api/auth/signin`, `POST /api/auth/signout` | Start or end a browser session. |
 | Signed in | `GET /api/me` | Get the current profile and role. |
+| Signed in | `PATCH /api/me` | Update your full name, Sri Lankan phone number, or delivery address. Send `full_name`, `phone`, or `delivery_address` as strings. Omit fields to keep them or send an empty string to clear them. |
 | Customer | `GET /api/cart`, `POST /api/cart/items` | Read your cart or add `product_variant_id` and `quantity`. |
 | Customer | `PATCH /api/cart/items/:id`, `DELETE /api/cart/items/:id` | Set a line's `quantity` or remove it. |
 | Customer | `POST /api/orders`, `GET /api/orders`, `GET /api/orders/:id` | Check out or read your own orders. |
+| Customer | `GET /api/orders/track?reference=JR-...` | Track your own order by order number (case-insensitive) or UUID. |
 | Worker | `GET /api/worker/orders`, `GET /api/worker/orders/:id`, `PATCH /api/worker/orders/:id/status` | Find orders, see packing details, and advance fulfillment. |
 | Admin | `GET /api/admin/orders`, `GET /api/admin/orders/:id`, `POST /api/admin/orders/:id/cancel` | View or cancel orders. Both staff order lists accept `status`. |
 | Admin | `GET`, `POST /api/admin/inventory-adjustments` | List stock adjustments (optionally filter by `product_variant_id`) or record an adjustment. |
@@ -73,6 +72,8 @@ Checkout validates a Sri Lankan phone number, records the prices, deducts stock,
 Workers submit `{"status":"PROCESSING"}` to start fulfillment and progress one step at a time:
 
 `PENDING` → `PROCESSING` → `READY_FOR_DISPATCH` → `DISPATCHED` → `COMPLETED`
+
+The **Track Order** page looks up an order by its checkout number or UUID. The tracking endpoint returns its current status, `updated_at`, and order details. It returns `404` if the reference does not match an order in the signed-in customer's account.
 
 An admin can cancel an order before it is dispatched. Cancellation returns stock to the order's recorded variants and creates inventory adjustment entries. Repeating the cancellation leaves stock unchanged. Legacy order lines with no variant ID cannot be automatically restocked.
 

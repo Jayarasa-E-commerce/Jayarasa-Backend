@@ -20,6 +20,7 @@ const (
 	otherID    = "10000000-0000-4000-8000-000000000002"
 	workerID   = "10000000-0000-4000-8000-000000000003"
 	adminID    = "10000000-0000-4000-8000-000000000004"
+	pendingID  = "10000000-0000-4000-8000-000000000005"
 	variantID  = "20000000-0000-4000-8000-000000000001"
 )
 
@@ -28,6 +29,9 @@ func TestCustomerAndWorkerAPI(t *testing.T) {
 
 	t.Run("an existing customer can restore their account from a Go session cookie", func(t *testing.T) {
 		testAccountSession(t, api)
+	})
+	t.Run("a pending customer can sign in with their original password", func(t *testing.T) {
+		testPendingCustomerSignIn(t, api, authProvider)
 	})
 	t.Run("a session survives access token expiry and concurrent profile requests", func(t *testing.T) {
 		testSessionRenewal(t, api, authProvider)
@@ -50,6 +54,9 @@ func TestCustomerAndWorkerAPI(t *testing.T) {
 				t.Fatalf("wrong profile for %s: %v", account.token, profile)
 			}
 		}
+	})
+	t.Run("signed-in accounts update only their own profile details", func(t *testing.T) {
+		testProfileEditing(t, api)
 	})
 
 	execFixture(t, db, `
@@ -148,7 +155,24 @@ func newTestAPI(t *testing.T) (*pgxpool.Pool, http.Handler, *testSessionProvider
 	if err != nil || !empty {
 		t.Fatalf("a fresh disposable test database is required: %v", err)
 	}
-	execFixture(t, db, `CREATE SCHEMA auth; CREATE TABLE auth.users (id uuid PRIMARY KEY)`)
+	execFixture(t, db, `
+		CREATE SCHEMA auth;
+		CREATE TABLE auth.users (
+			id uuid PRIMARY KEY,
+			instance_id uuid NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
+			email text,
+			role text NOT NULL DEFAULT 'authenticated',
+			email_confirmed_at timestamptz,
+			encrypted_password text,
+			invited_at timestamptz,
+			deleted_at timestamptz,
+			is_anonymous boolean NOT NULL DEFAULT false,
+			is_sso_user boolean NOT NULL DEFAULT false,
+			phone text,
+			banned_until timestamptz
+		);
+		CREATE TABLE auth.identities (user_id uuid REFERENCES auth.users(id), provider text NOT NULL);
+	`)
 	migrations, err := filepath.Glob("migrations/*.sql")
 	if err != nil || len(migrations) == 0 {
 		t.Fatalf("could not find migrations: %v", err)
@@ -164,11 +188,30 @@ func newTestAPI(t *testing.T) (*pgxpool.Pool, http.Handler, *testSessionProvider
 	for _, id := range []string{customerID, otherID, workerID, adminID} {
 		execFixture(t, db, `INSERT INTO auth.users (id) VALUES ($1)`, id)
 	}
+	execFixture(t, db, `INSERT INTO auth.users (id, email, encrypted_password) VALUES ($1, 'pending@example.com', 'provider-managed-hash')`, pendingID)
+	execFixture(t, db, `INSERT INTO auth.identities (user_id, provider) VALUES ($1, 'email')`, pendingID)
 	execFixture(t, db, `INSERT INTO users (id, email, full_name, role) VALUES ($1, 'worker@example.com', 'Packing Worker', 'WORKER')`, workerID)
 	execFixture(t, db, `INSERT INTO users (id, email, full_name, role) VALUES ($1, 'admin@example.com', 'Store Admin', 'ADMIN')`, adminID)
 
 	authProvider := &testSessionProvider{}
+	const secret = "sb_secret_session-test"
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.URL.Path == "/auth/v1/admin/users/"+pendingID {
+			var fields map[string]any
+			if r.Header.Get("apikey") != secret || json.NewDecoder(r.Body).Decode(&fields) != nil || len(fields) != 1 || fields["email_confirm"] != true {
+				t.Error("pending sign-in must only enable the existing account through Supabase Auth")
+				http.Error(w, "unexpected auth request", http.StatusBadRequest)
+				return
+			}
+			if _, err := db.Exec(r.Context(), `UPDATE auth.users SET email_confirmed_at = now() WHERE id = $1`, pendingID); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			authProvider.pendingConfirmed.Store(true)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		if r.Header.Get("apikey") != "test-public-key" {
 			http.Error(w, "unexpected auth request", 500)
 			return
@@ -183,7 +226,7 @@ func newTestAPI(t *testing.T) (*pgxpool.Pool, http.Handler, *testSessionProvider
 		}
 		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		token = authProvider.identity(token)
-		ids := map[string]string{"customer": customerID, "other": otherID, "worker": workerID, "admin": adminID, "unconfirmed": customerID}
+		ids := map[string]string{"customer": customerID, "other": otherID, "worker": workerID, "admin": adminID, "pending": pendingID, "unconfirmed": customerID}
 		id := ids[token]
 		if id == "" {
 			http.Error(w, "invalid or expired token", 401)
@@ -200,6 +243,7 @@ func newTestAPI(t *testing.T) (*pgxpool.Pool, http.Handler, *testSessionProvider
 		AppOrigin:              testAppOrigin,
 		SupabaseURL:            provider.URL,
 		SupabasePublishableKey: "test-public-key",
+		SupabaseSecretKey:      secret,
 		SessionEncryptionKey:   make([]byte, 32),
 		ProductPhotoDir:        t.TempDir(),
 	})

@@ -12,34 +12,56 @@ import (
 )
 
 const signupBody = `{"email":"new-customer@example.test","password":"new-customer-password"}`
+const signupProviderResponse = `{"access_token":"test-signup-access","refresh_token":"test-signup-refresh"}`
 
-func TestSignUpRequestsEmailConfirmation(t *testing.T) {
-	api := registrationTestAPI(t, func(w http.ResponseWriter, r *http.Request) {
+func TestSignUpWithEmailAndPassword(t *testing.T) {
+	api := registrationTestAPI(t, true, "", func(w http.ResponseWriter, r *http.Request) {
 		var credentials struct {
 			Email    string `json:"email"`
 			Password string `json:"password"`
 		}
-		if r.URL.Path != "/auth/v1/signup" || r.URL.Query().Get("redirect_to") != testAppOrigin+"/account/confirm" ||
+		if r.URL.Path != "/auth/v1/signup" || r.URL.RawQuery != "" ||
 			json.NewDecoder(r.Body).Decode(&credentials) != nil || credentials.Email != "new-customer@example.test" || credentials.Password != "new-customer-password" {
-			t.Error("sign-up should send the credentials and storefront confirmation URL to Supabase")
+			t.Error("sign-up should send just the credentials to Supabase")
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		_, _ = w.Write([]byte(`{"id":"test-provider-identity","email":"new-customer@example.test"}`))
+		_, _ = w.Write([]byte(signupProviderResponse))
 	})
 
 	res := browserRequest(t, api, "POST", "/api/auth/signup", testAppOrigin, signupBody, nil, http.StatusAccepted)
-	if len(res.Result().Cookies()) != 0 || strings.Contains(res.Body.String(), "test-provider-identity") {
-		t.Fatal("registration must not start a session or expose the provider response")
+	if len(res.Result().Cookies()) != 0 || strings.Contains(res.Body.String(), "test-signup-") {
+		t.Fatal("registration must not start a session or expose provider tokens")
 	}
-	if notice, ok := responseData(t, res)["message"].(string); !ok || !strings.Contains(notice, "confirmation link") {
-		t.Fatal("registration should tell the customer to check their email")
+	if notice, ok := responseData(t, res)["message"].(string); !ok || !strings.Contains(notice, "Sign in with your email and password") {
+		t.Fatal("registration should direct the customer to sign in with their password")
+	}
+}
+
+func TestSignUpWithoutEmailWhenConfirmationIsEnabled(t *testing.T) {
+	const secret = "sb_secret_registration-test"
+	api := registrationTestAPI(t, false, secret, func(w http.ResponseWriter, r *http.Request) {
+		var input map[string]any
+		if r.URL.Path != "/auth/v1/admin/users" || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "" ||
+			json.NewDecoder(r.Body).Decode(&input) != nil || len(input) != 3 ||
+			input["email"] != "new-customer@example.test" || input["password"] != "new-customer-password" || input["email_confirm"] != true {
+			t.Error("backend signup should create only the email/password account through Supabase Auth")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"10000000-0000-4000-8000-000000000011","email":"new-customer@example.test","email_confirmed_at":"2026-12-01T12:00:00Z"}`))
+	})
+
+	const body = `{"email":"new-customer@example.test","password":"new-customer-password","role":"ADMIN"}`
+	res := browserRequest(t, api, "POST", "/api/auth/signup", testAppOrigin, body, nil, http.StatusAccepted)
+	if len(res.Result().Cookies()) != 0 || strings.Contains(res.Body.String(), secret) {
+		t.Fatal("signup must neither create a browser session nor expose the server key")
 	}
 }
 
 func TestConfirmEmailConsumesTheLinkWithoutStartingASession(t *testing.T) {
 	var used atomic.Bool
-	api := registrationTestAPI(t, func(w http.ResponseWriter, r *http.Request) {
+	api := registrationTestAPI(t, false, "", func(w http.ResponseWriter, r *http.Request) {
 		var confirmation struct {
 			TokenHash string `json:"token_hash"`
 			Type      string `json:"type"`
@@ -68,8 +90,8 @@ func TestConfirmEmailConsumesTheLinkWithoutStartingASession(t *testing.T) {
 	}
 }
 
-func TestSignUpHandlesDuplicateAndUndeliverableEmails(t *testing.T) {
-	api := registrationTestAPI(t, func(w http.ResponseWriter, r *http.Request) {
+func TestSignUpHandlesDuplicateAddressesAndProviderErrors(t *testing.T) {
+	api := registrationTestAPI(t, true, "", func(w http.ResponseWriter, r *http.Request) {
 		var input struct {
 			Email string `json:"email"`
 		}
@@ -79,13 +101,17 @@ func TestSignUpHandlesDuplicateAndUndeliverableEmails(t *testing.T) {
 		}
 		switch input.Email {
 		case "new-customer@example.test":
-			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(signupProviderResponse))
 		case "registered@example.test":
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			_, _ = w.Write([]byte(`{"code":"user_already_exists"}`))
-		case "unavailable@example.test":
+		case "weak-password@example.test":
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error_code":"email_address_not_authorized","msg":"provider details"}`))
+			_, _ = w.Write([]byte(`{"code":400,"error_code":"weak_password","msg":"provider details"}`))
+		case "pending@example.test":
+			_, _ = w.Write([]byte(`{"email":"pending@example.test","email_confirmed_at":null}`))
+		case "limited@example.test":
+			w.WriteHeader(http.StatusTooManyRequests)
 		default:
 			t.Error("invalid or cross-origin sign-up should be rejected before calling Supabase")
 			w.WriteHeader(http.StatusInternalServerError)
@@ -99,17 +125,43 @@ func TestSignUpHandlesDuplicateAndUndeliverableEmails(t *testing.T) {
 	if created.Body.String() != duplicate.Body.String() {
 		t.Fatal("sign-up must not disclose which email addresses are already registered")
 	}
-	undeliverable := browserRequest(t, api, "POST", path, testAppOrigin, `{"email":"unavailable@example.test","password":"new-customer-password"}`, nil, http.StatusUnprocessableEntity)
-	if !strings.Contains(undeliverable.Body.String(), "email could not be sent") || strings.Contains(undeliverable.Body.String(), "provider details") {
-		t.Fatal("an undeliverable confirmation should give useful feedback without returning provider details")
+	weak := browserRequest(t, api, "POST", path, testAppOrigin, `{"email":"weak-password@example.test","password":"new-customer-password"}`, nil, http.StatusUnprocessableEntity)
+	if !strings.Contains(weak.Body.String(), "stronger password") || strings.Contains(weak.Body.String(), "provider details") {
+		t.Fatal("password policy errors should give useful feedback without returning provider details")
 	}
+	browserRequest(t, api, "POST", path, testAppOrigin, `{"email":"pending@example.test","password":"new-customer-password"}`, nil, http.StatusServiceUnavailable)
+	browserRequest(t, api, "POST", path, testAppOrigin, `{"email":"limited@example.test","password":"new-customer-password"}`, nil, http.StatusTooManyRequests)
 }
 
-func registrationTestAPI(t *testing.T, provider http.HandlerFunc) http.Handler {
+func TestSignUpDoesNotSendEmailWhenProviderRequiresConfirmation(t *testing.T) {
+	api := registrationTestAPI(t, false, "", func(w http.ResponseWriter, r *http.Request) {
+		t.Error("Go must not call signup on a provider configured to send confirmation email")
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	browserRequest(t, api, "POST", "/api/auth/signup", testAppOrigin, signupBody, nil, http.StatusServiceUnavailable)
+}
+
+func registrationTestAPI(t *testing.T, autoconfirm bool, secret string, provider http.HandlerFunc) http.Handler {
 	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.Header.Get("apikey") != "test-public-key" {
-			t.Error("expected a POST using the configured publishable key")
+		key := "test-public-key"
+		if r.URL.Path == "/auth/v1/admin/users" && secret != "" {
+			key = secret
+		}
+		if r.Header.Get("apikey") != key {
+			t.Error("requests to Supabase must use the key appropriate to the endpoint")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/auth/v1/settings" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"mailer_autoconfirm": autoconfirm,
+				"external":           map[string]bool{"email": true},
+			})
+			return
+		}
+		if r.Method != http.MethodPost {
+			t.Error("unexpected request to Supabase")
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -120,6 +172,7 @@ func registrationTestAPI(t *testing.T, provider http.HandlerFunc) http.Handler {
 		AppOrigin:              testAppOrigin,
 		SupabaseURL:            upstream.URL,
 		SupabasePublishableKey: "test-public-key",
+		SupabaseSecretKey:      secret,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -148,6 +148,14 @@ func (r *OrderRepository) Get(ctx context.Context, customerID, orderID string) (
 	return r.getDetail(ctx, r.db.QueryRow(ctx, `SELECT `+orderColumns+` FROM orders WHERE customer_id = $1 AND id = $2`, customerID, orderID))
 }
 
+func (r *OrderRepository) GetByNumber(ctx context.Context, customerID, orderNumber string) (models.OrderDetail, error) {
+	return r.getDetail(ctx, r.db.QueryRow(ctx, `
+		SELECT `+orderColumns+` FROM orders
+		WHERE customer_id = $1 AND lower(order_number) = lower($2)
+		ORDER BY (order_number = $2) DESC, created_at DESC, id LIMIT 1
+	`, customerID, orderNumber))
+}
+
 func (r *OrderRepository) getDetail(ctx context.Context, row pgx.Row) (models.OrderDetail, error) {
 	order, err := scanOrder(row)
 	if errors.Is(err, pgx.ErrNoRows) {
