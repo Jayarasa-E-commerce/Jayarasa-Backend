@@ -70,7 +70,7 @@ func newRouter(db *pgxpool.Pool, cfg *config.Config) (*gin.Engine, error) {
 	packageSizes := handlers.NewPackageSizeHandler(services.NewPackageSizeService(repositories.NewPackageSizeRepository(db)))
 	api.GET("/package-sizes", packageSizes.GetActivePackageSizes)
 	api.GET("/package-sizes/:id", packageSizes.GetPackageSizeByID)
-	auth := services.NewAuthService(repositories.NewUserRepository(db), sessions, cfg.SupabaseURL, cfg.SupabasePublishableKey)
+	auth := services.NewAuthService(repositories.NewUserRepository(db), sessions, cfg.SupabaseURL, cfg.SupabasePublishableKey, cfg.SupabaseSecretKey)
 	account := handlers.NewAuthHandler(auth, cfg.AppOrigin)
 	authRoutes := api.Group("/auth", middleware.RequireOrigin(cfg.AppOrigin))
 	authRoutes.POST("/signup", account.SignUp)
@@ -107,9 +107,9 @@ func newRouter(db *pgxpool.Pool, cfg *config.Config) (*gin.Engine, error) {
 
 func registerProtectedRoutes(api *gin.RouterGroup, requireUser gin.HandlerFunc, db *pgxpool.Pool, photos *productphotos.Store) {
 	protected := api.Group("", requireUser)
-	protected.GET("/me", func(c *gin.Context) {
-		c.JSON(200, gin.H{"data": middleware.CurrentUser(c)})
-	})
+	profile := handlers.NewProfileHandler(repositories.NewUserRepository(db))
+	protected.GET("/me", profile.Get)
+	protected.PATCH("/me", profile.Update)
 	orders := handlers.NewOrderHandler(repositories.NewOrderRepository(db))
 	routes.RegisterCustomerRoutes(protected, handlers.NewCartHandler(repositories.NewCartRepository(db)), orders)
 	routes.RegisterWorkerRoutes(protected, orders)

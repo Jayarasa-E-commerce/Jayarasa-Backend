@@ -28,14 +28,12 @@ func (h *AuthHandler) SignUp(c *gin.Context) {
 	if !bindRequest(c, &input, "A valid email and a password of at least 6 characters are required") {
 		return
 	}
-	err := h.auth.SignUp(c.Request.Context(), input.Email, input.Password, h.appOrigin+"/account/confirm")
+	err := h.auth.SignUp(c.Request.Context(), input.Email, input.Password)
 	switch {
 	case err == nil:
-		c.JSON(http.StatusAccepted, gin.H{"data": gin.H{"message": "Check your email for a confirmation link, then sign in."}})
+		c.JSON(http.StatusAccepted, gin.H{"data": gin.H{"message": "Sign in with your email and password to continue."}})
 	case errors.Is(err, services.ErrWeakPassword):
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "Choose a stronger password and try again."})
-	case errors.Is(err, services.ErrConfirmationEmailUnavailable):
-		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "A confirmation email could not be sent to that address. Try another email address."})
 	case errors.Is(err, services.ErrAuthRateLimited):
 		c.JSON(http.StatusTooManyRequests, gin.H{"error": "Too many account requests. Try again later."})
 	default:
@@ -44,7 +42,7 @@ func (h *AuthHandler) SignUp(c *gin.Context) {
 }
 
 func (h *AuthHandler) ConfirmEmail(c *gin.Context) {
-	const invalidLink = "This confirmation link is invalid or expired. Create an account again to request a new link."
+	const invalidLink = "This confirmation link is invalid or expired."
 	var input struct {
 		TokenHash string `json:"token_hash" binding:"required,max=512"`
 	}
@@ -88,7 +86,9 @@ func (h *AuthHandler) SignIn(c *gin.Context) {
 		h.setSession(c, session, int(services.SessionLifetime/time.Second))
 		c.JSON(http.StatusOK, gin.H{"data": user})
 	case errors.Is(err, services.ErrInvalidAccessToken):
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid email or password, or email is not confirmed"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid email or password"})
+	case errors.Is(err, services.ErrEmailNotConfirmed):
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Account setup is incomplete. Please try signing in again later."})
 	case errors.Is(err, services.ErrAuthRateLimited):
 		c.JSON(http.StatusTooManyRequests, gin.H{"error": "Too many sign-in attempts. Try again later."})
 	case errors.Is(err, services.ErrAuthUnavailable):

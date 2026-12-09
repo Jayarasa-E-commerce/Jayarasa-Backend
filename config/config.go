@@ -17,6 +17,7 @@ type Config struct {
 	DatabaseURL            string
 	SupabaseURL            string
 	SupabasePublishableKey string
+	SupabaseSecretKey      string
 	SessionEncryptionKey   []byte
 	ProductPhotoDir        string
 }
@@ -30,8 +31,12 @@ func Load() (*Config, error) {
 	}
 	supabaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("SUPABASE_URL")), "/")
 	supabaseKey := strings.TrimSpace(os.Getenv("SUPABASE_PUBLISHABLE_KEY"))
+	supabaseSecretKey := strings.TrimSpace(os.Getenv("SUPABASE_SECRET_KEY"))
 	if (supabaseURL == "") != (supabaseKey == "") {
 		return nil, fmt.Errorf("set both SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY to enable authentication")
+	}
+	if supabaseSecretKey != "" && supabaseKey == "" {
+		return nil, fmt.Errorf("SUPABASE_SECRET_KEY requires SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY")
 	}
 	if supabaseURL != "" {
 		projectURL, err := url.Parse(supabaseURL)
@@ -59,6 +64,7 @@ func Load() (*Config, error) {
 		DatabaseURL:            databaseURL,
 		SupabaseURL:            supabaseURL,
 		SupabasePublishableKey: supabaseKey,
+		SupabaseSecretKey:      supabaseSecretKey,
 		SessionEncryptionKey:   sessionKey,
 		ProductPhotoDir:        getEnv("PRODUCT_PHOTO_DIR", "var/product-photos"),
 	}, nil
